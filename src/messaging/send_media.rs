@@ -63,10 +63,11 @@ pub(crate) async fn send_media_file(
         base_info,
     );
     let client_id = req.msg.client_id.clone().unwrap_or_default();
-    api.send_message(&req).await?;
+    let server_message_id = api.send_message(&req).await?;
 
     Ok(SendResult {
         message_id: client_id,
+        server_message_id,
     })
 }
 

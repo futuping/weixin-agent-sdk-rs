@@ -53,11 +53,11 @@ graph TB
 | 模块 | 职责 |
 |------|------|
 | `client` | SDK 入口，Builder 模式，生命周期管理，优雅关闭 |
-| `api` | 7 个 iLink Bot HTTP API 端点封装 + Session Guard（长轮询冷却）+ Config Cache |
-| `monitor` | 长轮询循环，断线重连，退避策略，sync_buf 回调，Token 失效回调 |
-| `messaging` | 入站消息解析，出站消息构建（统一装配入口），出站 run 与工具调用进度，Context Token 内存管理 |
-| `cdn` | CDN 文件上传/下载，AES-128-ECB 加解密 |
-| `qr_login` | QR 码获取 + 状态轮询 API |
+| `api` | 7 个 iLink Bot HTTP API 端点封装（含 `SKRouteTag` + `_cradle_hostname` 路由）+ Session Guard + Config Cache |
+| `monitor` | 长轮询循环，断线重连，退避策略，sync_buf 变更去重回调，Token 失效回调 |
+| `messaging` | 入站消息解析（含无损 ID、`svr_id` 引用与 `resolve_partial_quote`），出站消息构建，出站 run 与工具调用进度（含 3 次连续失败熔断），Context Token 内存管理 |
+| `cdn` | CDN 文件上传/下载（含 30s 空闲停滞超时与可选总超时），AES-128-ECB 加解密 |
+| `qr_login` | QR 码获取（含 `verify_pin` 与 `bot_spam_ticket`）+ 状态轮询（含 IDC 重定向）+ 实名授权 CGI（`RealNameAuthClient`） |
 | `media` | MIME 类型检测（46 项映射） |
 | `types` | 协议数据类型、常量、枚举（入站枚举保留未知 wire 值） |
 | `error` | 统一错误枚举（`#[non_exhaustive]`） |

@@ -133,6 +133,12 @@ impl MessageHandler for E2eHandler {
                     .as_deref()
                     .unwrap_or("(服务端未下发)")
             );
+            if let Some(pt) = &ref_msg.partial_text {
+                reply += &format!(
+                    "\npartial_text: start='{}'[{}] .. end='{}'[{}]",
+                    pt.start, pt.startindex, pt.end, pt.endindex
+                );
+            }
             reply += &format!("\n\n你的回复: {text}");
             ctx.reply_text(&reply).await?;
             return Ok(());
@@ -616,10 +622,11 @@ async fn main() -> anyhow::Result<()> {
             let result = client.send_text(&to, &text, ct.as_deref()).await?;
 
             println!(
-                "✅ 消息已发送 (from={}, to={}, id={})",
+                "✅ 消息已发送 (from={}, to={}, id={}, server_id={:?})",
                 user_label(&user_dir),
                 to,
-                result.message_id
+                result.message_id,
+                result.server_message_id
             );
         }
     }

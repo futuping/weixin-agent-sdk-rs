@@ -172,8 +172,8 @@ mod tests {
             NetErrorKind::Timeout,
             NetErrorKind::Unknown,
         ] {
-            assert!(!kind.description().is_empty());
-            assert!(!kind.as_str().is_empty());
+            assert_ne!(kind.description(), "");
+            assert_ne!(kind.as_str(), "");
         }
     }
 }

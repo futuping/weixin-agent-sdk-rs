@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::api::client::HttpApiClient;
 use crate::api::config_cache::ConfigCache;
+use crate::cdn::download::DownloadOptions;
 use crate::error::Result;
 use crate::messaging::inbound::SendResult;
 use crate::messaging::outbound_run::OutboundRun;
@@ -25,6 +26,7 @@ pub struct MessageSender {
     pub(crate) cdn_base_url: String,
     pub(crate) config_cache: Arc<ConfigCache>,
     pub(crate) markdown_filter_enabled: bool,
+    pub(crate) download_options: DownloadOptions,
 }
 
 impl MessageSender {
@@ -85,8 +87,11 @@ impl MessageSender {
             self.api.base_info(),
         );
         let message_id = req.msg.client_id.clone().unwrap_or_default();
-        self.api.send_message(&req).await?;
-        Ok(SendResult { message_id })
+        let server_message_id = self.api.send_message(&req).await?;
+        Ok(SendResult {
+            message_id,
+            server_message_id,
+        })
     }
 
     /// Start an outbound run with an auto-generated run ID.

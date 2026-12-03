@@ -42,20 +42,26 @@ mod client;
 
 // ── Public re-exports ───────────────────────────────────────────────
 
+pub use api::client::sanitize_bot_agent;
+pub use cdn::download::DownloadOptions;
 pub use client::{WeixinClient, WeixinClientBuilder};
 pub use config::{WeixinConfig, WeixinConfigBuilder};
 pub use error::{Error, Result};
 pub use messaging::inbound::{
-    ContextTokenStore, MediaInfo, MessageContext, RefMessageInfo, SendResult,
+    ContextTokenStore, MediaInfo, MessageContext, RefMessageInfo, SendResult, resolve_partial_quote,
 };
 pub use messaging::markdown_filter::{StreamingMarkdownFilter, filter_markdown};
 pub use messaging::outbound_run::OutboundRun;
 pub use monitor::poll_loop::{MessageHandler, TokenStaleInfo};
-pub use qr_login::login::{LoginStatus, QrLoginApi, QrLoginSession, StandaloneQrLogin};
+pub use qr_login::login::{
+    LoginStatus, QrLoginApi, QrLoginSession, QrStartOptions, StandaloneQrLogin,
+};
+pub use qr_login::realname::{RealNameAuthClient, RealNameAuthStatus, RealNameAuthTicket};
 #[allow(deprecated)] // Re-exported so existing callers of the old name keep compiling.
 pub use types::SESSION_EXPIRED_ERRCODE;
 pub use types::{
-    CdnMedia, MediaType, MessageItemType, MessageState, MessageType, STALE_TOKEN_ERRCODE,
-    ToolCallResultItem, ToolCallStartItem, ToolCallStatus, TypingStatus, UploadMediaType,
+    CdnMedia, MediaType, MessageItemType, MessageState, MessageType, PartialText,
+    STALE_TOKEN_ERRCODE, ToolCallResultItem, ToolCallStartItem, ToolCallStatus, TypingStatus,
+    UploadMediaType,
 };
 pub use util::net_error::NetErrorKind;

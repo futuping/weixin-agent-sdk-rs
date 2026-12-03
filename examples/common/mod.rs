@@ -124,7 +124,12 @@ pub async fn qr_login(
             LoginStatus::BindedRedirect => {
                 anyhow::bail!("account already bound to another bot, cannot login");
             }
-            LoginStatus::Wait | LoginStatus::ScannedButRedirect { .. } => {
+            LoginStatus::ScannedButRedirect { redirect_host } => {
+                tracing::info!(redirect_host = %redirect_host, "IDC redirect, switching polling host");
+                session.set_redirect_host(&redirect_host);
+                verify_code = None;
+            }
+            LoginStatus::Wait => {
                 verify_code = None;
             }
             _ => {

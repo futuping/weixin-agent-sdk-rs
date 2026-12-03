@@ -48,14 +48,22 @@ pub async fn upload_buffer_to_cdn(
         {
             Ok(res) => {
                 let status = res.status().as_u16();
+                let header_err = res
+                    .headers()
+                    .get("x-error-message")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
                 if (400..500).contains(&status) {
-                    let msg = res.text().await.unwrap_or_default();
+                    let msg = match header_err {
+                        Some(h) => h,
+                        None => res.text().await.unwrap_or_default(),
+                    };
                     return Err(Error::CdnUpload(format!("client error {status}: {msg}")));
                 }
                 if status != 200 {
-                    let msg = format!("server error {status}");
+                    let msg = header_err.unwrap_or_else(|| format!("status {status}"));
                     tracing::error!(attempt, status, "CDN server error");
-                    last_error = Some(Error::CdnUpload(msg));
+                    last_error = Some(Error::CdnUpload(format!("server error: {msg}")));
                     continue;
                 }
                 let download_param = res

@@ -388,7 +388,8 @@ impl StreamingMarkdownFilter {
             }
             InlineType::Italic => {
                 let chars: Vec<char> = acc.chars().collect();
-                for j in 0..chars.len() {
+                let mut j = 0;
+                while j < chars.len() {
                     if chars[j] == '\n' {
                         let before: String = chars[..j + 1].iter().collect();
                         let after: String = chars[j + 1..].iter().collect();
@@ -399,6 +400,7 @@ impl StreamingMarkdownFilter {
                     }
                     if chars[j] == '*' {
                         if j + 1 < chars.len() && chars[j + 1] == '*' {
+                            j += 2;
                             continue;
                         }
                         let content: String = chars[..j].iter().collect();
@@ -410,12 +412,14 @@ impl StreamingMarkdownFilter {
                             format!("*{content}*")
                         };
                     }
+                    j += 1;
                 }
                 String::new()
             }
             InlineType::UItalic => {
                 let chars: Vec<char> = acc.chars().collect();
-                for j in 0..chars.len() {
+                let mut j = 0;
+                while j < chars.len() {
                     if chars[j] == '\n' {
                         let before: String = chars[..j + 1].iter().collect();
                         let after: String = chars[j + 1..].iter().collect();
@@ -426,6 +430,7 @@ impl StreamingMarkdownFilter {
                     }
                     if chars[j] == '_' {
                         if j + 1 < chars.len() && chars[j + 1] == '_' {
+                            j += 2;
                             continue;
                         }
                         let content: String = chars[..j].iter().collect();
@@ -437,6 +442,7 @@ impl StreamingMarkdownFilter {
                             format!("_{content}_")
                         };
                     }
+                    j += 1;
                 }
                 String::new()
             }
@@ -588,5 +594,25 @@ mod tests {
         // Leading whitespace is preserved (sol transitions to body, content passes through)
         let result = filter_markdown("    indented");
         assert_eq!(result, "    indented");
+    }
+
+    #[test]
+    fn nested_bold_inside_italic_skips_double_marker_pair() {
+        assert_eq!(
+            filter_markdown("*hello **bold** world*"),
+            "*hello **bold** world*"
+        );
+        assert_eq!(
+            filter_markdown("*你好 **粗体** 世界*"),
+            "你好 **粗体** 世界"
+        );
+        assert_eq!(
+            filter_markdown("_hello __bold__ world_"),
+            "_hello __bold__ world_"
+        );
+        assert_eq!(
+            filter_markdown("_你好 __粗体__ 世界_"),
+            "你好 __粗体__ 世界"
+        );
     }
 }

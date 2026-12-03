@@ -25,6 +25,10 @@ pub enum Error {
         errmsg: String,
     },
 
+    /// Server returned HTTP 2xx with an empty response body where JSON was required.
+    #[error("API returned an empty response body (endpoint or item type may not be supported)")]
+    EmptyResponse,
+
     /// Bot token is stale; the poll loop has entered its cooldown window.
     ///
     /// Only long polling is paused — outbound calls are not blocked by the SDK.

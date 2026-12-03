@@ -99,8 +99,11 @@ pub(crate) async fn send_text(
     };
     let req = build_text_message(to, &text, context_token, run_id, base_info);
     let message_id = req.msg.client_id.clone().unwrap_or_default();
-    api.send_message(&req).await?;
-    Ok(SendResult { message_id })
+    let server_message_id = api.send_message(&req).await?;
+    Ok(SendResult {
+        message_id,
+        server_message_id,
+    })
 }
 
 #[cfg(test)]

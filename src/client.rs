@@ -138,11 +138,15 @@ impl WeixinClientBuilder {
             .ok_or_else(|| Error::Config("message handler is required".into()))?;
         let api = Arc::new(HttpApiClient::new(&self.config));
         let config_cache = Arc::new(ConfigCache::new(Arc::clone(&api)));
+        let download_options = crate::cdn::download::DownloadOptions::new()
+            .with_total_timeout(self.config.download_timeout)
+            .with_idle_timeout(self.config.download_idle_timeout);
         let sender = Arc::new(MessageSender {
             api: Arc::clone(&api),
             cdn_base_url: self.config.cdn_base_url.clone(),
             config_cache,
             markdown_filter_enabled: self.config.markdown_filter_enabled,
+            download_options,
         });
         Ok(WeixinClient {
             config: Arc::new(self.config),

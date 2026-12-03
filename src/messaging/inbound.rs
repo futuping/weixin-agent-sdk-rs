@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use crate::error::Result;
 use crate::messaging::outbound_run::OutboundRun;
 use crate::types::{
-    CdnMedia, MediaType, MessageItem, MessageItemType, MessageState, MessageType,
+    CdnMedia, MediaType, MessageItem, MessageItemType, MessageState, MessageType, PartialText,
     SendTypingRequest, TypingStatus, WeixinMessage,
 };
 use crate::util::random::generate_id;
@@ -37,29 +37,33 @@ pub struct MediaInfo {
 
 /// Quoted (referenced) message info.
 ///
-/// The server does not always echo the quoted message's content: `title` and
-/// `body` were both observed empty for a quoted text message, while
-/// `referenced_msg_id` was populated with that message's platform ID. Treat
-/// `referenced_msg_id` as the reliable way to correlate a quote with a message
-/// you saw earlier, and the other two fields as best-effort.
+/// Newer `WeChat` clients often send ID-only quotes (`ref_msg.svr_id`, omitting
+/// `ref_msg.message_item` and `title`), optionally paired with [`PartialText`]
+/// substring markers when the user selected only part of the quoted message.
+/// Treat `referenced_msg_id` as the canonical key for looking up the original
+/// message in your persistence layer, and pass that stored text to
+/// [`resolve_partial_quote`] when `partial_text` is `Some`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RefMessageInfo {
     /// Summary title. May be `None` even when a quote is present.
     pub title: Option<String>,
-    /// Body text of the quoted message. May be empty even when a quote is present.
+    /// Body text of the quoted message. `None` when omitted by ID-only quotes.
     pub body: Option<String>,
-    /// Item-level ID of the quoted message, when the server provides it.
-    ///
-    /// Matches the `message_id` the platform assigned to that message.
+    /// Platform ID of the quoted message (`ref_msg.svr_id`, falling back to `ref_msg.message_item.msg_id`).
     pub referenced_msg_id: Option<String>,
+    /// Substring selection metadata when the user quoted a slice of a message.
+    pub partial_text: Option<PartialText>,
 }
 
 /// Result of sending a message.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SendResult {
-    /// Client-generated message ID.
+    /// Client-generated message ID (`client_id`). Empty when skipped by a circuit breaker.
     pub message_id: String,
+    /// Server-assigned platform message ID, when returned by `sendMessage`.
+    pub server_message_id: Option<String>,
 }
 
 /// Inbound message context passed to the handler.
@@ -69,8 +73,8 @@ pub struct MessageContext {
     /// Not a platform ID and not stable across restarts — use
     /// [`MessageContext::server_message_id`] for platform-side identity.
     pub message_id: String,
-    /// Server-assigned message ID.
-    pub server_message_id: Option<i64>,
+    /// Server-assigned platform message ID (lossless `uint64` string; falls back to item `msg_id`).
+    pub server_message_id: Option<String>,
     /// Sender user ID.
     pub from: String,
     /// Recipient user ID.
@@ -121,14 +125,20 @@ impl MessageContext {
                 .cdn_media
                 .as_ref()
                 .ok_or_else(|| crate::error::Error::CdnUpload("no cdn_media".into()))?;
-            crate::cdn::download::download_and_decrypt(
+            crate::cdn::download::download_and_decrypt_with_options(
                 &self.sender.cdn_base_url,
                 cdn_media,
                 aes_key,
+                self.sender.download_options,
             )
             .await?
         } else if let Some(cdn_media) = &media.cdn_media {
-            crate::cdn::download::download_plain(&self.sender.cdn_base_url, cdn_media).await?
+            crate::cdn::download::download_plain_with_options(
+                &self.sender.cdn_base_url,
+                cdn_media,
+                self.sender.download_options,
+            )
+            .await?
         } else {
             return Err(crate::error::Error::CdnUpload(
                 "no media source available".into(),
@@ -353,24 +363,127 @@ fn extract_media_from_item(item: &MessageItem) -> Option<MediaInfo> {
     }
 }
 
+/// Extract platform message ID: prefers top-level `message_id`, falls back to first item `msg_id`.
+pub fn extract_server_message_id(msg: &WeixinMessage) -> Option<String> {
+    if let Some(top) = msg
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(top.to_owned());
+    }
+    for item in msg.item_list.as_deref().unwrap_or(&[]) {
+        if let Some(id) = item
+            .msg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 /// Extract ref message info.
 fn extract_ref_message(items: &[MessageItem]) -> Option<RefMessageInfo> {
     for item in items {
         if let Some(ref_msg) = &item.ref_msg {
+            let referenced_msg_id = ref_msg
+                .svr_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    ref_msg
+                        .message_item
+                        .as_ref()
+                        .and_then(|ri| ri.msg_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
             return Some(RefMessageInfo {
                 title: ref_msg.title.clone(),
                 body: ref_msg
                     .message_item
                     .as_ref()
                     .map(|ri| body_from_item_list(&[*ri.clone()])),
-                referenced_msg_id: ref_msg
-                    .message_item
-                    .as_ref()
-                    .and_then(|ri| ri.msg_id.clone()),
+                referenced_msg_id,
+                partial_text: ref_msg.partial_text.clone(),
             });
         }
     }
     None
+}
+
+fn nth_index_of(text: &str, needle: &str, occurrence: usize, from_byte: usize) -> Option<usize> {
+    if needle.is_empty() || from_byte > text.len() {
+        return None;
+    }
+    let mut pos = from_byte;
+    for current in 0..=occurrence {
+        let rel = text.get(pos..)?.find(needle)?;
+        pos += rel;
+        if current < occurrence {
+            pos += needle.len();
+        }
+    }
+    Some(pos)
+}
+
+fn md5_hex(text: &str) -> String {
+    use md5::Digest;
+    let mut hasher = md5::Md5::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn partial_candidate(full_text: &str, partial: &PartialText, relative_end: bool) -> Option<String> {
+    let start_occ = usize::try_from(partial.startindex).ok()?;
+    let end_occ = usize::try_from(partial.endindex).ok()?;
+    let start = nth_index_of(full_text, &partial.start, start_occ, 0)?;
+    let end_from = if relative_end {
+        start + partial.start.len()
+    } else {
+        0
+    };
+    let end = nth_index_of(full_text, &partial.end, end_occ, end_from)?;
+    if end < start {
+        return None;
+    }
+    full_text
+        .get(start..end + partial.end.len())
+        .map(str::to_owned)
+}
+
+/// Resolve the selected substring of a partial-text quote against the full original text.
+///
+/// Supports both observed protocol interpretations of `endindex` (global occurrence
+/// vs. occurrence relative to `start`), using `quotemd5` to disambiguate when
+/// provided and defaulting to global indexing otherwise. Returns `None` when the
+/// markers cannot be matched or `quotemd5` does not match.
+pub fn resolve_partial_quote(full_text: &str, partial: &PartialText) -> Option<String> {
+    if full_text.is_empty() || partial.start.is_empty() || partial.end.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<String> = Vec::with_capacity(2);
+    if let Some(global) = partial_candidate(full_text, partial, false) {
+        candidates.push(global);
+    }
+    if let Some(relative) = partial_candidate(full_text, partial, true) {
+        if !candidates.contains(&relative) {
+            candidates.push(relative);
+        }
+    }
+
+    if partial.quotemd5.is_empty() {
+        return candidates.into_iter().next();
+    }
+    let expected = partial.quotemd5.to_ascii_lowercase();
+    candidates.into_iter().find(|c| md5_hex(c) == expected)
 }
 
 /// Returns `true` if this message should be processed by the handler.
@@ -397,7 +510,7 @@ pub fn parse_inbound_message(msg: &WeixinMessage, sender: Arc<MessageSender>) ->
 
     MessageContext {
         message_id: generate_id("weixin-agent"),
-        server_message_id: msg.message_id,
+        server_message_id: extract_server_message_id(msg),
         from: msg.from_user_id.clone().unwrap_or_default(),
         to: msg.to_user_id.clone().unwrap_or_default(),
         timestamp: msg.create_time_ms.unwrap_or(0),
@@ -493,6 +606,7 @@ mod tests {
                     }),
                     ..Default::default()
                 })),
+                ..Default::default()
             }),
             ..Default::default()
         }];
@@ -601,6 +715,7 @@ mod tests {
                     }),
                     ..Default::default()
                 })),
+                ..Default::default()
             }),
             ..Default::default()
         }];
@@ -626,6 +741,7 @@ mod tests {
                     }),
                     ..Default::default()
                 })),
+                ..Default::default()
             }),
             ..Default::default()
         }];
@@ -649,5 +765,117 @@ mod tests {
             ..Default::default()
         }];
         assert!(extract_media(&progress).is_none());
+    }
+
+    #[test]
+    fn ref_message_prefers_svr_id_for_id_only_quotes() {
+        let items = vec![MessageItem {
+            item_type: Some(MessageItemType::Text),
+            text_item: Some(TextItem {
+                text: Some("reply".into()),
+            }),
+            ref_msg: Some(RefMessage {
+                svr_id: Some("9007199254740993123".into()),
+                partial_text: Some(PartialText {
+                    start: "a".into(),
+                    end: "c".into(),
+                    startindex: 0,
+                    endindex: 0,
+                    quotemd5: String::new(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let info = extract_ref_message(&items).unwrap();
+        assert_eq!(
+            info.referenced_msg_id.as_deref(),
+            Some("9007199254740993123")
+        );
+        assert!(info.body.is_none());
+        assert!(info.partial_text.is_some());
+    }
+
+    #[test]
+    fn extract_server_message_id_prefers_top_level_and_falls_back_to_item() {
+        let both = WeixinMessage {
+            message_id: Some("10".into()),
+            item_list: Some(vec![MessageItem {
+                msg_id: Some("11".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(extract_server_message_id(&both).as_deref(), Some("10"));
+
+        let item_only = WeixinMessage {
+            item_list: Some(vec![MessageItem {
+                msg_id: Some("11".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(extract_server_message_id(&item_only).as_deref(), Some("11"));
+    }
+
+    #[test]
+    fn resolve_partial_quote_global_and_relative_and_cjk() {
+        // Global occurrence example from upstream protocol spec
+        let p1 = PartialText {
+            start: "a".into(),
+            end: "c".into(),
+            startindex: 1,
+            endindex: 1,
+            quotemd5: md5_hex("abc"),
+        };
+        assert_eq!(
+            resolve_partial_quote("abcedfabcgh", &p1).as_deref(),
+            Some("abc")
+        );
+
+        // Relative endindex disambiguated by quotemd5
+        let full = "x-end start first-end second-end";
+        let selected = "start first-end second-end";
+        let p2 = PartialText {
+            start: "start".into(),
+            end: "end".into(),
+            startindex: 0,
+            endindex: 1,
+            quotemd5: md5_hex(selected),
+        };
+        assert_eq!(resolve_partial_quote(full, &p2).as_deref(), Some(selected));
+
+        // CJK multi-byte substring without hash
+        let cjk = "第一段：你好世界。第二段：你好微信协议！";
+        let p3 = PartialText {
+            start: "你好".into(),
+            end: "协议".into(),
+            startindex: 1,
+            endindex: 0,
+            quotemd5: String::new(),
+        };
+        assert_eq!(
+            resolve_partial_quote(cjk, &p3).as_deref(),
+            Some("你好微信协议")
+        );
+
+        // Negative index or wrong MD5 returns None
+        let bad_idx = PartialText {
+            start: "h".into(),
+            end: "o".into(),
+            startindex: -1,
+            endindex: 0,
+            quotemd5: String::new(),
+        };
+        assert!(resolve_partial_quote("hello", &bad_idx).is_none());
+
+        let bad_hash = PartialText {
+            start: "h".into(),
+            end: "o".into(),
+            startindex: 0,
+            endindex: 0,
+            quotemd5: "not-the-md5".into(),
+        };
+        assert!(resolve_partial_quote("hello", &bad_hash).is_none());
     }
 }

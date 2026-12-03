@@ -136,7 +136,7 @@ mod tests {
         let ct = encrypt(b"", &key).unwrap();
         assert_eq!(ct.len(), 16); // one full padding block
         let pt = decrypt(&ct, &key).unwrap();
-        assert!(pt.is_empty());
+        assert_eq!(pt, [] as [u8; 0]);
     }
 
     #[test]

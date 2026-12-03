@@ -1,6 +1,6 @@
 [package]
 name = "weixin-agent"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85.0"
 description = "Pure protocol SDK for Weixin iLink Bot API — iLink AI Bot protocol, not coupled with OpenClaw"
@@ -13,7 +13,7 @@ keywords = ["weixin", "wechat", "bot", "ilink", "agent"]
 categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "fs", "time", "rt"] }
+tokio = { version = "1", features = ["macros", "fs", "time", "rt", "sync"] }
 reqwest = { version = "0.13", features = ["rustls", "json", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -189,9 +189,11 @@ pub(crate) async fn run_monitor(
             .or(resp.sync_buf.as_ref())
             .filter(|b| !b.is_empty());
         if let Some(new_buf) = new_buf {
-            get_updates_buf.clone_from(new_buf);
-            if let Err(e) = handler.on_sync_buf_updated(new_buf).await {
-                tracing::error!(error = %e, "on_sync_buf_updated failed");
+            if new_buf != &get_updates_buf {
+                get_updates_buf.clone_from(new_buf);
+                if let Err(e) = handler.on_sync_buf_updated(new_buf).await {
+                    tracing::error!(error = %e, "on_sync_buf_updated failed");
+                }
             }
         }
 

@@ -5,20 +5,21 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-%3E%3D1.85.0-orange.svg)](https://www.rust-lang.org)
 
-微信 iLink AI Bot 协议的 Rust SDK 实现，基于 [`@tencent-weixin/openclaw-weixin`](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin) v2.4.6 协议层等价移植。
+微信 iLink AI Bot 协议的 Rust SDK 实现，基于 [`@tencent-weixin/openclaw-weixin`](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin) **v3.0.0-beta-1** 协议层等价移植。
 
 本 SDK 是纯协议层实现，**不耦合 OpenClaw**，可用于自定义 Agent 接入微信 ClawBot 使用。
 
 ## 功能特性
 
 - iLink Bot API 全端点封装（getUpdates / sendMessage / getUploadUrl / getConfig / sendTyping / notifyStart / notifyStop）
-- 长轮询消息循环（自动退避重连、Token 失效处理与回调、动态超时调整）
-- CDN 文件上传/下载（AES-128-ECB 加解密、自动重试）
-- 消息收发（文本、图片、视频、文件、语音，含引用消息解析）
-- 工具调用进度消息（item type 11 / 12）与 `run_id` 出站关联
+- 长轮询消息循环（自动退避重连、Token 失效处理与回调、动态超时调整、游标变更去重回调）
+- CDN 文件上传/下载（AES-128-ECB 加解密、上传自动重试、下载 30s 停滞超时保护 + 可选总时限）
+- 消息收发与无损 ID（文本、图片、视频、文件、语音；`uint64` 消息 ID 无损解析与出站 `server_message_id` 回传）
+- 新版引用消息与局部引用解析（兼容 `svr_id` ID 引用、`PartialText` 与 `resolve_partial_quote`）
+- 工具调用进度消息（item type 11 / 12）、`run_id` 出站关联与单轮连续 3 次失败自动熔断
 - 出站文本 Markdown 过滤（`StreamingMarkdownFilter`，默认开启，可配置关闭）
-- QR 码登录 API 封装（含配对码验证流程）
-- 连接生命周期通知（notifyStart / notifyStop）
+- QR 码登录与实名授权协议封装（含 PIN 校验/`verify_pin`、IDC 重定向切换、非本人绑定实名 CGI `RealNameAuthClient`）
+- 连接生命周期通知（notifyStart / notifyStop）与 `route_tag`（`SKRouteTag` + `_cradle_hostname`）支持
 - 协议向前兼容：入站枚举保留未知 wire 值，协议新增类型不会打断消息解析
 - 纯协议 SDK — 不管理状态持久化，由调用方自行决定存储策略
 - 统一 async/await（基于 tokio + rustls）
@@ -27,7 +28,7 @@
 
 | 参考实现 | 版本 | 说明 |
 |---------|------|------|
-| [`@tencent-weixin/openclaw-weixin`](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin) | 2.4.6 | 协议层等价移植（不包含 OpenClaw 插件框架部分） |
+| [`@tencent-weixin/openclaw-weixin`](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin) | 3.0.0-beta-1 | 协议层等价移植（不包含 OpenClaw 插件宿主与本地存储层） |
 
 版本变更与迁移指南见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -82,18 +83,19 @@ async fn main() -> Result<()> {
 |------|:---:|:------:|
 | HTTP API 封装 | ✅ | |
 | 长轮询 + 重连 | ✅ | |
-| CDN 上传/下载/加密 | ✅ | |
-| 消息解析/构建 | ✅ | |
+| CDN 上传/下载/加密/停滞超时 | ✅ | |
+| 消息解析/构建 + 无损消息 ID | ✅ | |
+| 引用 ID (`svr_id`) 与局部引用算法 (`resolve_partial_quote`) | ✅ | |
 | 出站 Markdown 过滤 | ✅ | |
-| 出站 run 关联（run_id） | ✅ | |
-| 工具调用进度消息构建 | ✅ | |
-| QR 码 API 调用 | ✅ | |
+| 出站 run 关联（run_id）+ 工具进度构建与熔断 | ✅ | |
+| QR 码登录与实名授权 CGI 调用 | ✅ | |
 | 连接生命周期通知 | ✅ | |
 | Context Token 内存管理 | ✅ | |
-| sync_buf 持久化 | | ✅ |
+| sync_buf / 待处理消息队列持久化 | | ✅ |
+| 引用历史消息缓存（如 SQLite） | | ✅ |
 | 账号凭证存储 | | ✅ |
-| 权限白名单 | | ✅ |
-| 斜杠命令 | | ✅ |
+| 权限白名单 / 扫码主人校验 | | ✅ |
+| 斜杠命令 / 连续消息防抖合并 | | ✅ |
 | run 边界与工具进度上报时机 | | ✅ |
 
 `sync_buf` 通过 `MessageHandler::on_sync_buf_updated()` 回调通知，调用方自行持久化。Context Token 提供 `export_all()` / `import()` 接口供调用方备份恢复。
@@ -105,9 +107,11 @@ async fn main() -> Result<()> {
 ```rust
 let config = WeixinConfig::builder()
     .token("your-bot-token")
-    .bot_agent("my-app/1.0")       // 可选，默认 "weixin-agent-rs"
-    .markdown_filter(false)         // 可选，默认 true（开启出站 markdown 过滤）
-    .base_url("https://custom.example.com/")  // 可选
+    .bot_agent("my-app/1.0")                       // 可选，默认 "weixin-agent-rs/0.4.0"（按 Name/Version 清洗）
+    .markdown_filter(false)                        // 可选，默认 true（开启出站 markdown 过滤）
+    .route_tag(10086)                              // 可选，同时发送 SKRouteTag 头与 _cradle_hostname=g10086
+    .download_idle_timeout(Duration::from_secs(30)) // 可选，CDN 下载停滞超时，默认 30s
+    .base_url("https://custom.example.com/")       // 可选
     .build()?;
 ```
 
@@ -165,21 +169,21 @@ run.send_text("执行完成，结果是 ...").await?;
 
 要点：
 
+- **内置单轮工具进度熔断** — 对齐上游 v3.0.0-beta-1：当服务端不支持 item type 11 / 12（返回 HTTP 200 空响应体）或返回错误时，`tool_call_start` / `tool_call_result` 作为尽力而为（best-effort）遥测不会打断调用方逻辑；同一 `OutboundRun` 内连续失败达 3 次后自动熔断，丢弃该 run 后续及排队中的工具进度请求，避免触发服务端突发反刷限制（`ret = -2`），同 run 的 `send_text` / `send_media` 不受影响。
 - **顺序由 `await` 保证** — 每次发送是一次独立 HTTP 请求，依次 await 即为对端可见顺序；并发 spawn 则顺序由调用方负责。
 - **run 边界是应用层概念** — SDK 不替调用方推断；已有自己的运行标识时用 `.with_run_id(id)` 覆盖。
-- **是否上报进度是应用层策略** — 不调用这两个原语即等于关闭该能力。
+- **是否上报进度是应用层策略** — 不调用这两个原语即等于关闭该能力；可通过 `run.is_tool_progress_disabled()` 查询是否已熔断。
 - `client.run(to, context_token)` 提供无入站消息时的同等入口。
 
-真机行为（2026-08-13 对生产 API 实测，微信客户端）：
+真机行为与协议背景：
 
-- 进度消息（item type 11 / 12）**被服务端接受**（HTTP 200、无错误码），但响应为空体、**不分配 `message_id`** —— 而任何含文本 item 的消息都会返回 `message_id`。也就是说服务端不把进度 item 当作会话消息，**微信客户端不渲染**它们。
-- 已穷举五种变体（`GENERATING` 态、与文本混在同一 `item_list`、补 `msg_id`/`update_time_ms`、去掉 `run_id`/`context_token`）均不改变结果；`getConfig` 也无任何能力开关。判断为 **iLink 侧预留、尚未启用的能力**。
-- `run_id` **未观察到影响客户端呈现**：同一 `run_id` 的多条文本与分属不同 `run_id` 的消息，在客户端看不出分组差异。应把它当作服务端侧关联字段。
-- 因此这两个能力当前的价值在于**协议对齐与向前兼容**（iLink 启用时本 SDK 已能说这套协议），而非终端可见的进度展示。若你的产品依赖用户看到进度，请改用普通文本消息。
+- 进度消息（item type 11 / 12）在未启用该能力的后端上返回 HTTP 200 空响应体、**不分配 `message_id`**（而含文本/媒体的消息返回 `{"message_id": <uint64>}`）。SDK 底层将空响应体识别为 `Error::EmptyResponse`，由 `OutboundRun` 在连续 3 次失败后自动熔断本轮进度发送。
+- `run_id` 应视为服务端侧关联字段。
+- 若你的产品当前强依赖用户可见进度，请使用普通文本消息。
 
 ### 发送失败必须处理
 
-`sendMessage` 成功时**不返回 `ret`**（文本/媒体返回 `{"message_id":…}`，进度返回空体），但失败时会返回 HTTP 200 + 非零 `ret`，SDK 将其转为 `Err(Error::Api { errcode, errmsg })`。实测存在的情况：
+`sendMessage` 成功时返回 JSON（如 `{"message_id":…}`，可能不含 `ret`），失败时返回非零 `ret` 或空响应体，SDK 将其转为 `Err(Error::Api { .. })` 或 `Err(Error::EmptyResponse)`。实测存在的情况：
 
 - **突发发送触发服务端反刷限制** → `{"ret":-2,"errmsg":"prepare failed"}`，此后**分钟级**内该 bot 的所有发送都失败（与 `context_token` 无关），随后自愈。实测边界：34 秒内 18 条会触发，170 秒内 10 条安全。
 
@@ -196,7 +200,7 @@ use weixin_agent::{StandaloneQrLogin, WeixinConfig, LoginStatus};
 
 let config = WeixinConfig::builder().token("").build()?;
 let qr = StandaloneQrLogin::new(&config);
-let session = qr.start(None, &[]).await?;
+let mut session = qr.start(None, &[]).await?;
 println!("请扫描二维码: {}", session.qrcode_img_content);
 
 loop {
@@ -205,14 +209,34 @@ loop {
             // 保存 token，用 token 创建 WeixinClient
             break;
         }
+        LoginStatus::ScannedButRedirect { redirect_host } => {
+            // 切换后续状态轮询到指定 IDC 域名
+            session.set_redirect_host(&redirect_host);
+        }
         LoginStatus::NeedVerifyCode => {
-            // 提示用户输入手机上显示的验证码
+            // 提示用户输入手机上显示的 PIN 码
             // 下次 poll_status 时传入 Some("1234")
         }
         LoginStatus::Expired => { /* 重新获取 QR 码 */ }
         _ => tokio::time::sleep(Duration::from_secs(2)).await,
     }
 }
+```
+
+如需强制开启绑定 PIN 校验，或走「非本人绑定」的实名授权流程，可使用 `QrStartOptions` 与 `RealNameAuthClient`：
+
+```rust
+use weixin_agent::{QrStartOptions, RealNameAuthClient, RealNameAuthStatus};
+
+// 非本人绑定时：先获取实名授权二维码并轮询通过，拿到 bot_spam_ticket
+let realname = RealNameAuthClient::new();
+let ticket = realname.get_auth_url().await?;
+// 展示 ticket.auth_url 供操作者实名微信扫码，轮询 query_auth_result(&ticket.bot_spam_ticket) 直至 Approved
+
+let opts = QrStartOptions::new()
+    .verify_pin(true)
+    .bot_spam_ticket(ticket.bot_spam_ticket);
+let session = qr.start_with_options(&opts).await?;
 ```
 
 已有 `WeixinClient` 实例时也可通过 `client.qr_login()` 获取 QR 登录 API：

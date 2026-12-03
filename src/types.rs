@@ -7,8 +7,10 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 
 /// iLink-App-Id header value.
 pub const ILINK_APP_ID: &str = "bot";
-/// Channel version sent in `base_info`.
-pub const CHANNEL_VERSION: &str = "2.4.6";
+/// Channel version sent in `base_info` and real-name `plugin_version`.
+pub const CHANNEL_VERSION: &str = "3.0.0-beta-1";
+/// Default `bot_agent` value (`Name/Version` grammar).
+pub const DEFAULT_BOT_AGENT: &str = concat!("weixin-agent-rs/", env!("CARGO_PKG_VERSION"));
 /// Fixed QR code base URL.
 pub const QR_CODE_BASE_URL: &str = "https://ilinkai.weixin.qq.com/";
 /// Default bot type for QR login.
@@ -26,7 +28,7 @@ pub const SESSION_EXPIRED_ERRCODE: i32 = STALE_TOKEN_ERRCODE;
 /// Text chunk limit (characters).
 pub const TEXT_CHUNK_LIMIT: usize = 4000;
 
-// ── Timing constants (ms) ───────────────────────────────────────────
+// ── Timing & retry constants ────────────────────────────────────────
 
 /// Long-poll timeout.
 pub const DEFAULT_LONG_POLL_TIMEOUT_MS: u64 = 35_000;
@@ -34,10 +36,14 @@ pub const DEFAULT_LONG_POLL_TIMEOUT_MS: u64 = 35_000;
 pub const DEFAULT_API_TIMEOUT_MS: u64 = 15_000;
 /// Config/typing API timeout.
 pub const DEFAULT_CONFIG_TIMEOUT_MS: u64 = 10_000;
+/// Default idle (stall) timeout for CDN media downloads.
+pub const DEFAULT_MEDIA_DOWNLOAD_IDLE_TIMEOUT_MS: u64 = 30_000;
 /// Poll-loop pause after the server reports a stale token.
 pub const SESSION_PAUSE_DURATION_MS: u64 = 3_600_000;
 /// Max consecutive poll failures before backoff.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Max consecutive tool-progress send failures before circuit-breaking the current run.
+pub const MAX_CONSECUTIVE_TOOL_SEND_FAILURES: u32 = 3;
 /// Backoff delay after max failures.
 pub const BACKOFF_DELAY_MS: u64 = 30_000;
 /// Normal retry delay.
@@ -288,6 +294,68 @@ impl ToolCallStatus {
     }
 }
 
+// ── Lossless wire ID deserialization ────────────────────────────────
+
+/// Deserialize platform message IDs (`message_id`, `msg_id`, `svr_id`) losslessly.
+///
+/// On the wire these fields are `uint64` (or occasionally negative integers or
+/// strings) and can exceed `i64::MAX` (`18446744073709551615`). Converting both
+/// JSON integers and JSON strings to `String` prevents batch-wide deserialization
+/// failures and keeps all platform IDs directly comparable.
+mod opt_wire_id {
+    use std::fmt;
+
+    use serde::de::{self, Deserializer, Visitor};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct WireIdVisitor;
+
+        impl<'de> Visitor<'de> for WireIdVisitor {
+            type Value = Option<String>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string, integer, or null message ID")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(Self)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v.to_string()))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+        }
+
+        deserializer.deserialize_option(WireIdVisitor)
+    }
+}
+
 // ── BaseInfo ────────────────────────────────────────────────────────
 
 /// Metadata attached to every outgoing API request.
@@ -309,9 +377,9 @@ pub fn build_base_info_with_agent(bot_agent: &str) -> BaseInfo {
     }
 }
 
-/// Build a `BaseInfo` with the current channel version (legacy, prefer `build_base_info_with_agent`).
+/// Build a `BaseInfo` with the current channel version and default `bot_agent`.
 pub fn build_base_info() -> BaseInfo {
-    build_base_info_with_agent("weixin-agent-rs")
+    build_base_info_with_agent(DEFAULT_BOT_AGENT)
 }
 
 // ── CDN / Media sub-structures ──────────────────────────────────────
@@ -442,15 +510,45 @@ pub struct VideoItem {
     pub thumb_width: Option<i64>,
 }
 
+/// Substring selection metadata for partial-text quotes in newer `WeChat` clients.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialText {
+    /// Prefix marker of the selected substring.
+    #[serde(default)]
+    pub start: String,
+    /// Suffix marker of the selected substring.
+    #[serde(default)]
+    pub end: String,
+    /// Zero-based occurrence index of `start`.
+    #[serde(default)]
+    pub startindex: i64,
+    /// Zero-based occurrence index of `end` (global or relative to `start`, disambiguated by `quotemd5`).
+    #[serde(default)]
+    pub endindex: i64,
+    /// Hex-encoded MD5 of the UTF-8 selected substring, when provided.
+    #[serde(default)]
+    pub quotemd5: String,
+}
+
 /// Reference (quoted) message.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RefMessage {
-    /// Quoted message item.
+    /// Quoted message item (omitted by newer clients that send ID-only quotes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_item: Option<Box<MessageItem>>,
     /// Summary title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Server message ID used when newer clients omit the inline quoted content.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_wire_id::deserialize"
+    )]
+    pub svr_id: Option<String>,
+    /// Metadata describing a selected substring of the quoted message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<PartialText>,
 }
 
 /// Tool call start payload (item type 11).
@@ -495,8 +593,12 @@ pub struct MessageItem {
     /// Whether generation is complete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_completed: Option<bool>,
-    /// Item-level message ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Item-level message ID (losslessly decoded from string or integer).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_wire_id::deserialize"
+    )]
     pub msg_id: Option<String>,
     /// Referenced (quoted) message.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -532,9 +634,13 @@ pub struct WeixinMessage {
     /// Sequence number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
-    /// Server-assigned message ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<i64>,
+    /// Server-assigned message ID (`uint64` on the wire, parsed losslessly as string).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_wire_id::deserialize"
+    )]
+    pub message_id: Option<String>,
     /// Sender user ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_user_id: Option<String>,
@@ -625,6 +731,13 @@ pub struct SendMessageRequest {
 /// `sendMessage` response body (internal).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct SendMessageResponse {
+    /// Server-assigned message ID (`uint64` on the wire, parsed losslessly).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_wire_id::deserialize"
+    )]
+    pub message_id: Option<String>,
     /// Return code (0 or absent = success).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ret: Option<i32>,
@@ -849,7 +962,7 @@ mod tests {
 
     #[test]
     fn channel_version_matches_reference() {
-        assert_eq!(CHANNEL_VERSION, "2.4.6");
+        assert_eq!(CHANNEL_VERSION, "3.0.0-beta-1");
         assert_eq!(STALE_TOKEN_ERRCODE, -14);
     }
 
@@ -861,6 +974,52 @@ mod tests {
         assert_eq!(err.errmsg.as_deref(), Some("stale"));
         let ok: SendMessageResponse = serde_json::from_str("{}").unwrap();
         assert!(ok.ret.is_none());
+        assert!(ok.message_id.is_none());
+
+        let with_id: SendMessageResponse =
+            serde_json::from_str(r#"{"ret":0,"message_id":18446744073709551615}"#).unwrap();
+        assert_eq!(with_id.message_id.as_deref(), Some("18446744073709551615"));
+    }
+
+    #[test]
+    fn wire_ids_accept_u64_max_negative_int_string_and_null() {
+        let json = r#"{
+            "message_id": 18446744073709551615,
+            "item_list": [
+                {
+                    "type": 1,
+                    "msg_id": 9007199254740993,
+                    "ref_msg": {
+                        "svr_id": -9007199254740993,
+                        "partial_text": {
+                            "start": "a",
+                            "end": "c",
+                            "startindex": 1,
+                            "endindex": 1,
+                            "quotemd5": "900150983cd24fb0d6963f7d28e17f72"
+                        }
+                    }
+                },
+                {
+                    "type": 1,
+                    "msg_id": "already-string",
+                    "ref_msg": { "svr_id": null }
+                }
+            ]
+        }"#;
+        let msg: WeixinMessage = serde_json::from_str(json).unwrap();
+        assert_eq!(msg.message_id.as_deref(), Some("18446744073709551615"));
+        let items = msg.item_list.unwrap();
+        assert_eq!(items[0].msg_id.as_deref(), Some("9007199254740993"));
+        let ref0 = items[0].ref_msg.as_ref().unwrap();
+        assert_eq!(ref0.svr_id.as_deref(), Some("-9007199254740993"));
+        let pt = ref0.partial_text.as_ref().unwrap();
+        assert_eq!(pt.start, "a");
+        assert_eq!(pt.end, "c");
+        assert_eq!(pt.startindex, 1);
+        assert_eq!(pt.endindex, 1);
+        assert_eq!(items[1].msg_id.as_deref(), Some("already-string"));
+        assert!(items[1].ref_msg.as_ref().unwrap().svr_id.is_none());
     }
 
     #[test]

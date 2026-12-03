@@ -60,18 +60,36 @@ pub fn redact_body(body: &str, max_len: usize) -> String {
     for key in &[
         "context_token",
         "bot_token",
+        "bot_spam_ticket",
         "token",
         "authorization",
         "Authorization",
     ] {
-        let pattern = format!("\"{key}\":\"");
+        let key_token = format!("\"{key}\"");
         let mut search_from = 0;
         while search_from < redacted.len() {
-            let Some(pos) = redacted[search_from..].find(&pattern) else {
+            let Some(pos) = redacted[search_from..].find(&key_token) else {
                 break;
             };
-            let start = search_from + pos;
-            let value_start = start + pattern.len();
+            let after_key = search_from + pos + key_token.len();
+            let rest = &redacted[after_key..];
+            let ws_after_key = rest.len() - rest.trim_start_matches([' ', '\t', '\r', '\n']).len();
+            let colon_pos = after_key + ws_after_key;
+            if redacted.as_bytes().get(colon_pos) != Some(&b':') {
+                search_from = after_key;
+                continue;
+            }
+            let after_colon = &redacted[colon_pos + 1..];
+            let ws_after_colon = after_colon.len()
+                - after_colon
+                    .trim_start_matches([' ', '\t', '\r', '\n'])
+                    .len();
+            let quote_pos = colon_pos + 1 + ws_after_colon;
+            if redacted.as_bytes().get(quote_pos) != Some(&b'"') {
+                search_from = colon_pos + 1;
+                continue;
+            }
+            let value_start = quote_pos + 1;
             if value_start >= redacted.len() {
                 break;
             }
@@ -147,10 +165,11 @@ mod tests {
 
     #[test]
     fn redact_body_sensitive_fields() {
-        let body = r#"{"token":"secret123","name":"bob"}"#;
+        let body = r#"{"token":"secret123","bot_spam_ticket": "deadbeef1234","name":"bob"}"#;
         let r = redact_body(body, 500);
         assert!(r.contains("<redacted>"));
         assert!(!r.contains("secret123"));
+        assert!(!r.contains("deadbeef1234"));
         assert!(r.contains("bob"));
     }
 
